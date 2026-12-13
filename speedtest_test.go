@@ -730,6 +730,72 @@ func TestUploadSizingTimeoutLeavesReadyConnectionsToMeasure(t *testing.T) {
 	}
 }
 
+func TestUploadWarmupErrorsStillEndTheRun(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		path        string
+		afterUpload bool
+		all         bool
+		reject      bool
+	}{
+		{name: "all uploads time out during sizing", path: "/upload", all: true},
+		{name: "initial probe times out", path: "/latency"},
+		{name: "final probe times out", path: "/latency", afterUpload: true},
+		{name: "upload rejected during sizing", path: "/upload", reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := &service{readDelay: 25 * time.Millisecond}
+			var injected atomic.Int64
+			var uploaded sync.Map
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// A final probe follows an upload on this connection, even
+				// if another worker is still on its first latency probe.
+				_, sent := uploaded.Load(r.RemoteAddr)
+				if r.URL.Path == "/upload" {
+					uploaded.Store(r.RemoteAddr, true)
+				}
+				if r.Header.Get("X-Speedtest-Phase") == "warmup" && r.URL.Path == tc.path && sent == tc.afterUpload &&
+					(tc.all || injected.CompareAndSwap(0, 1)) {
+					if tc.all {
+						injected.Add(1)
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+					if tc.reject {
+						http.Error(w, "rejected", http.StatusBadRequest)
+						return
+					}
+					<-r.Context().Done()
+					return
+				}
+				e.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			cfg := testConfig(srv.URL)
+			cfg.warmup = 3 * time.Second
+			res, err := run(t.Context(), cfg, upload, nil)
+			want := int64(1)
+			if tc.all {
+				want = int64(cfg.connections)
+			}
+			if injected.Load() != want {
+				t.Fatalf("injected %d failures, want %d", injected.Load(), want)
+			}
+			if err == nil || res.Bytes != 0 {
+				t.Fatalf("got %+v, %v, want an error and no measured bytes", res, err)
+			}
+			if tc.reject {
+				if !strings.Contains(err.Error(), "400 Bad Request") {
+					t.Errorf("got %v, want an upload rejection", err)
+				}
+			} else if !errors.Is(err, errConnectTimeout) {
+				t.Errorf("got %v, want %v", err, errConnectTimeout)
+			}
+		})
+	}
+}
+
 func TestNoConnectionThatEverConnectsSaysSo(t *testing.T) {
 	t.Parallel()
 	_, srv := newService(t, &service{})
