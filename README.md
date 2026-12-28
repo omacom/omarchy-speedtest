@@ -29,8 +29,8 @@ It exits 0 with a result, 1 when the test fails and 2 for a usage error.
   connection that has not even opened by then, as when a lossy network keeps
   dropping its SYN, is left out and the others measure; `--json` reports how
   many connections measured. Upload connections also grow their payload until
-  a request takes 250 ms, then the five-second window starts. Download
-  connections skip that: they stream the largest payload until the window
+  a request takes 250 ms. If a connection times out while sizing its upload or waiting for the final probe, the ready connections still measure for five seconds. With no ready connections the test reports a timeout.
+  Download connections skip sizing and stream the largest payload until the window
   closes, and warm-up transfers would only take a slow link's time.
 - Only payload counts, never other traffic on the machine.
 - Downloads count body bytes as they arrive, in one window that opens at

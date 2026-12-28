@@ -145,8 +145,9 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 	// Every worker reports by warmupEnd: warm-up runs under that deadline.
 	// A worker whose TCP connection never opened by then, such as one whose
 	// SYN a lossy network keeps dropping, is left out and the rest measure.
-	// Any other failure ends the run, a connected worker that ran out of
-	// warm-up included, and so does no worker being ready.
+	// A slow uplink can also run out of time finishing upload warm-up after
+	// both initial probes succeeded. Leave that worker out too. Errors during
+	// the initial probes and failures other than timeouts still end the run.
 	active := make([]*worker, 0, cfg.connections)
 	var stalled error
 	for range cfg.connections {
@@ -154,7 +155,7 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 		switch {
 		case r.err == nil:
 			active = append(active, r.w)
-		case errors.Is(r.err, errConnectTimeout) && !r.w.dialed.Load():
+		case errors.Is(r.err, errConnectTimeout) && (!r.w.dialed.Load() || r.w.sizing):
 			stalled = r.err
 		default:
 			return result{}, r.err
@@ -395,6 +396,7 @@ type worker struct {
 	reset       error        // measured POST reset before the window closed, guarded by uploadClose.mu
 
 	latency  time.Duration // a request on the warm connection
+	sizing   bool          // passed the initial probes and entered upload warm-up
 	warmSize int64
 	warmTime time.Duration
 
@@ -625,6 +627,7 @@ func (w *worker) warm(ctx context.Context, deadline time.Time) (err error) {
 	if w.dir == download {
 		return nil
 	}
+	w.sizing = true
 	size := w.sizes[0]
 	took, err := w.do(warm, w.dir, size, false)
 	if err != nil {
