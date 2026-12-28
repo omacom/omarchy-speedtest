@@ -694,19 +694,28 @@ func TestAConnectionThatNeverConnectsLeavesTheRestToMeasure(t *testing.T) {
 
 func TestUploadSizingTimeoutLeavesReadyConnectionsToMeasure(t *testing.T) {
 	t.Parallel()
-	for _, confirmedOnly := range []bool{true, false} {
-		name := "upload"
-		if confirmedOnly {
-			name = "upload confirmed"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		path          string
+		confirmedOnly bool
+	}{
+		{name: "upload confirmed", path: "/upload", confirmedOnly: true},
+		{name: "upload", path: "/upload"},
+		{name: "final flush probe", path: "/latency"},
+		{name: "final flush probe confirmed", path: "/latency", confirmedOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			// All eight connections finish their probes. One upload stalls
-			// while sizing its payload on the shared link.
 			e := &service{readDelay: 25 * time.Millisecond}
 			var held atomic.Bool
+			var uploaded sync.Map
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/upload" && r.Header.Get("X-Speedtest-Phase") == "warmup" && held.CompareAndSwap(false, true) {
+				// The flush is the only warm-up probe after an upload on this connection.
+				if r.URL.Path == "/upload" {
+					uploaded.Store(r.RemoteAddr, true)
+				}
+				_, sent := uploaded.Load(r.RemoteAddr)
+				if sent && r.URL.Path == tc.path && r.Header.Get("X-Speedtest-Phase") == "warmup" && held.CompareAndSwap(false, true) {
 					_, _ = io.Copy(io.Discard, r.Body)
 					<-r.Context().Done()
 					return
@@ -715,47 +724,22 @@ func TestUploadSizingTimeoutLeavesReadyConnectionsToMeasure(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			cfg := testConfig(srv.URL)
-			cfg.test = &testHooks{confirmedOnly: confirmedOnly}
+			cfg.test = &testHooks{confirmedOnly: tc.confirmedOnly}
 			res, _ := measure(t, cfg, upload)
+			if !held.Load() {
+				t.Fatalf("never stalled %s", tc.name)
+			}
 			if res.Connections != cfg.connections-1 {
 				t.Errorf("measured on %d connections, want %d", res.Connections, cfg.connections-1)
 			}
 			e.mu.Lock()
 			served := e.measured
 			e.mu.Unlock()
-			if served == 0 || res.Bytes < served || (confirmedOnly && res.Bytes != served) {
+			if served == 0 || res.Bytes < served || (tc.confirmedOnly && res.Bytes != served) {
 				t.Errorf("counted %d upload bytes, server read %d in full", res.Bytes, served)
 			}
 		})
 	}
-	t.Run("final flush probe", func(t *testing.T) {
-		t.Parallel()
-		// A worker that finished sizing just before warm-up ends can still hit
-		// the deadline on the trailing flush probe; the ready workers measure.
-		e := &service{readDelay: 25 * time.Millisecond}
-		var held atomic.Bool
-		var uploaded sync.Map
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, sent := uploaded.Load(r.RemoteAddr)
-			if r.URL.Path == "/upload" {
-				uploaded.Store(r.RemoteAddr, true)
-			}
-			if r.URL.Path == "/latency" && r.Header.Get("X-Speedtest-Phase") == "warmup" && sent && held.CompareAndSwap(false, true) {
-				<-r.Context().Done()
-				return
-			}
-			e.ServeHTTP(w, r)
-		}))
-		t.Cleanup(srv.Close)
-		cfg := testConfig(srv.URL)
-		res, _ := measure(t, cfg, upload)
-		if !held.Load() {
-			t.Fatal("never stalled a final flush probe")
-		}
-		if res.Connections != cfg.connections-1 {
-			t.Errorf("measured on %d connections, want %d", res.Connections, cfg.connections-1)
-		}
-	})
 }
 
 func TestUploadWarmupErrorsStillEndTheRun(t *testing.T) {
