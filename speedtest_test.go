@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 // served in the measured phase so a test can compare the client's result
 // with the server's own count.
 type service struct {
+	resetUpload func(http.ResponseWriter, *http.Request) bool
 	latency     time.Duration // before every response
 	chunk       int           // download write size
 	chunkDelay  time.Duration // after every download write
@@ -248,6 +250,9 @@ func (e *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if measured {
 			e.mark(got)
+			if e.resetUpload != nil && e.resetUpload(w, r) {
+				return
+			}
 		}
 		if e.badAck && measured {
 			e.mu.Lock()
@@ -916,5 +921,114 @@ func TestAFailureCountsByWhetherTheWindowHadClosed(t *testing.T) {
 	}
 	if late := after.fail(bad); !late {
 		t.Error("a failure after the close was not called late")
+	}
+}
+
+func TestUploadResetAtWindowClose(t *testing.T) {
+	t.Parallel()
+	var closing uploadClose
+	reset, live := new(worker), new(worker)
+	workers := []*worker{reset, live}
+	reset.started.Store(2)
+	reset.bytes.Store(1024)
+	if !closing.retire(reset, syscall.ECONNRESET) {
+		t.Fatal("reset before the snapshot was ignored")
+	}
+	closing.close(func() (int64, bool) { return 1024, true })
+	if closing.retire(live, syscall.ECONNRESET) {
+		t.Fatal("reset after the snapshot changed the result")
+	}
+	if err := uploadError(workers, true); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("only the reset connection started an upload, got %v", err)
+	}
+	live.started.Store(1)
+	if err := uploadError(workers, true); err != nil {
+		t.Fatalf("live upload in flight at the snapshot: %v", err)
+	}
+	live.acked = 1024
+	if err := uploadError(workers, false); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("only the reset connection confirmed bytes, got %v", err)
+	}
+}
+
+// Reset the third measured POST on one connection after reading its body.
+// The server saw that body, but the client received no reply to confirm
+// either it or the preceding upload on this connection.
+func TestUploadReset(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name               string
+		confirmedOnly, all bool
+	}{
+		{"one", false, false},
+		{"one/confirmed", true, false},
+		{"all", false, true},
+		{"all/confirmed", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var dropped int64
+			var resets int
+			type history struct {
+				count int
+				last  int64
+			}
+			seen := make(map[string]history)
+			resetUpload := func(w http.ResponseWriter, r *http.Request) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				h := seen[r.RemoteAddr]
+				seen[r.RemoteAddr] = history{h.count + 1, r.ContentLength}
+				if h.count != 2 || (!tc.all && resets > 0) {
+					return false
+				}
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return false
+				}
+				if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+					t.Error(err)
+				}
+				_ = conn.Close()
+				resets++
+				dropped += h.last + r.ContentLength
+				return true
+			}
+			e, srv := newService(t, &service{
+				readDelay:   24 * time.Millisecond,
+				rcvBuf:      32 << 10,
+				resetUpload: resetUpload,
+			})
+			cfg := testConfig(srv.URL)
+			cfg.connections = 2
+			cfg.test = &testHooks{confirmedOnly: tc.confirmedOnly}
+			res, err := run(t.Context(), cfg, upload, nil)
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.all {
+				if resets != cfg.connections || !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatalf("%d resets, got %+v, %v; want a reset error", resets, res, err)
+				}
+				return
+			}
+			if err != nil || resets != 1 {
+				t.Fatalf("%d resets, run: %v", resets, err)
+			}
+			e.mu.Lock()
+			served, received := e.measured, e.rxBytes
+			e.mu.Unlock()
+			if res.Connections != 2 || res.Bytes <= 0 || res.Seconds < 4 || res.Seconds > 6 {
+				t.Fatalf("unexpected result after reset: %+v", res)
+			}
+			if tc.confirmedOnly || runtime.GOOS != "linux" {
+				if want := served - dropped; res.Bytes != want {
+					t.Errorf("counted %d bytes, want %d confirmed", res.Bytes, want)
+				}
+			} else if res.Bytes < served || res.Bytes > received+128<<10 {
+				t.Errorf("counted %d bytes, server completed %d and read %d", res.Bytes, served, received)
+			}
+		})
 	}
 }
