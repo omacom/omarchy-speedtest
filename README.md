@@ -53,6 +53,11 @@ It exits 0 with a result, 1 when the test fails and 2 for a usage error.
   about the service, uploads count confirmed requests: an acknowledgement does not
   prove the body arrived, but the next request answered on the same
   connection does, and the clock runs until the last one answers.
+- If a measured upload gets a TCP reset, that connection stops. The others
+  continue over the original window. Bytes already counted stay in the
+  result and the failed request is never replayed. If every measuring
+  connection resets, the test fails. The JSON connection count includes
+  connections that started measuring and later reset.
 - Upload requests are sized to take at most a second, start at 16 KiB so
   slow uplinks still finish one inside the window, and grow one size at a
   time.
