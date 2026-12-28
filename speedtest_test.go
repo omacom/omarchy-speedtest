@@ -249,10 +249,10 @@ func (e *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if measured {
-			e.mark(got)
 			if e.resetUpload != nil && e.resetUpload(w, r) {
 				return
 			}
+			e.mark(got)
 		}
 		if e.badAck && measured {
 			e.mu.Lock()
@@ -938,16 +938,26 @@ func TestUploadResetAtWindowClose(t *testing.T) {
 	if closing.retire(live, syscall.ECONNRESET) {
 		t.Fatal("reset after the snapshot changed the result")
 	}
-	if err := uploadError(workers, true); !errors.Is(err, syscall.ECONNRESET) {
+	if err := closing.uploadError(workers, true); !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("only the reset connection started an upload, got %v", err)
 	}
 	live.started.Store(1)
-	if err := uploadError(workers, true); err != nil {
+	if err := closing.uploadError(workers, true); err != nil {
 		t.Fatalf("live upload in flight at the snapshot: %v", err)
 	}
 	live.acked = 1024
-	if err := uploadError(workers, false); !errors.Is(err, syscall.ECONNRESET) {
+	if err := closing.uploadError(workers, false); !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("only the reset connection confirmed bytes, got %v", err)
+	}
+
+	// An unavailable kernel count must not freeze out drain-period resets.
+	var noKernel uploadClose
+	noKernel.close(func() (int64, bool) { return 0, false })
+	if !noKernel.retire(new(worker), syscall.ECONNRESET) {
+		t.Fatal("unavailable kernel snapshot blocked a drain reset")
+	}
+	if !isUploadReset(syscall.ECONNRESET) || !isUploadReset(syscall.EPIPE) || !isUploadReset(net.ErrClosed) || isUploadReset(io.EOF) {
+		t.Fatal("isUploadReset misclassified errors")
 	}
 }
 
@@ -993,7 +1003,7 @@ func TestUploadReset(t *testing.T) {
 				}
 				_ = conn.Close()
 				resets++
-				dropped += h.last + r.ContentLength
+				dropped += h.last
 				return true
 			}
 			e, srv := newService(t, &service{
@@ -1001,9 +1011,17 @@ func TestUploadReset(t *testing.T) {
 				rcvBuf:      32 << 10,
 				resetUpload: resetUpload,
 			})
+			var servedAtClose atomic.Int64
 			cfg := testConfig(srv.URL)
 			cfg.connections = 2
-			cfg.test = &testHooks{confirmedOnly: tc.confirmedOnly}
+			cfg.test = &testHooks{
+				confirmedOnly: tc.confirmedOnly,
+				read: func(time.Time, int64) {
+					e.mu.Lock()
+					servedAtClose.Store(e.measured)
+					e.mu.Unlock()
+				},
+			}
 			res, err := run(t.Context(), cfg, upload, nil)
 			mu.Lock()
 			defer mu.Unlock()
@@ -1026,9 +1044,104 @@ func TestUploadReset(t *testing.T) {
 				if want := served - dropped; res.Bytes != want {
 					t.Errorf("counted %d bytes, want %d confirmed", res.Bytes, want)
 				}
-			} else if res.Bytes < served || res.Bytes > received+128<<10 {
-				t.Errorf("counted %d bytes, server completed %d and read %d", res.Bytes, served, received)
+			} else {
+				// Compare against what the server had already completed when the
+				// window closed, so bytes read after the snapshot do not race it.
+				if atClose := servedAtClose.Load(); atClose > 0 {
+					served = atClose
+				}
+				if res.Bytes < served || res.Bytes > received+128<<10 {
+					t.Errorf("counted %d bytes, server completed %d and read %d", res.Bytes, served, received)
+				}
 			}
 		})
+	}
+}
+
+func TestUploadResetDuringDrainDoesNotStretchConfirmedClock(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var first time.Time
+	var injected bool
+	_, srv := newService(t, &service{
+		readDelay: 25 * time.Millisecond,
+		resetUpload: func(w http.ResponseWriter, _ *http.Request) bool {
+			mu.Lock()
+			if first.IsZero() {
+				first = time.Now()
+			}
+			doReset := !injected && time.Since(first) >= 4*time.Second
+			if doReset {
+				injected = true
+			}
+			mu.Unlock()
+			if !doReset {
+				return false
+			}
+			// Hold 2 s into drain before sending RST.
+			time.Sleep(2 * time.Second)
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return false
+			}
+			if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+				t.Error(err)
+			}
+			_ = conn.Close()
+			return true
+		},
+	})
+	cfg := testConfig(srv.URL)
+	cfg.connections = 2
+	cfg.test = &testHooks{confirmedOnly: true}
+	res, err := run(t.Context(), cfg, upload, nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	didReset := injected
+	mu.Unlock()
+	if !didReset {
+		t.Fatal("never injected a drain-period reset")
+	}
+	if res.Seconds > 5.8 {
+		t.Errorf("late reset stretched confirmed clock to %.2fs, want ~5s", res.Seconds)
+	}
+}
+
+func TestUploadMidBodyResetLeavesSurvivorsToMeasure(t *testing.T) {
+	t.Parallel()
+	e := &service{readDelay: 15 * time.Millisecond, rcvBuf: 32 << 10}
+	var resetOnce atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/upload" && r.Header.Get("X-Speedtest-Phase") == "measure" && r.ContentLength >= 1<<20 && resetOnce.CompareAndSwap(false, true) {
+			buf := make([]byte, 16<<10)
+			_, _ = io.ReadFull(r.Body, buf)
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+				t.Error(err)
+			}
+			_ = conn.Close()
+			return
+		}
+		e.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := testConfig(srv.URL)
+	cfg.connections = 2
+	res, err := run(t.Context(), cfg, upload, nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !resetOnce.Load() {
+		t.Fatal("never injected a mid-body reset")
+	}
+	if res.Bytes == 0 || res.Connections != 2 {
+		t.Errorf("unexpected result after mid-body reset: %+v", res)
 	}
 }

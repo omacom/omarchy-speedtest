@@ -188,6 +188,10 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 
 	started = time.Now()
 	socket.start()
+	if socket != nil && !socket.ok {
+		socket = nil
+	}
+	closing.kernel = socket != nil
 	if cfg.test != nil && cfg.test.opened != nil {
 		cfg.test.opened(started)
 	}
@@ -215,7 +219,7 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 		if c.err != nil {
 			return result{}, c.err
 		}
-		if err := uploadError(workers, true); err != nil {
+		if err := closing.uploadError(workers, true); err != nil {
 			return result{}, err
 		}
 		return result{Bytes: c.bytes, Seconds: cfg.window.Seconds(), Mbps: mbps(c.bytes, cfg.window), Connections: connections}, nil
@@ -300,7 +304,7 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 		} else if n, ok := socket.delivered(); ok {
 			// Every worker stopped before the window closed. The kernel
 			// count holds, over the time the run took.
-			if err := uploadError(workers, true); err != nil {
+			if err := closing.uploadError(workers, true); err != nil {
 				return result{}, err
 			}
 			elapsed := ended.Sub(started)
@@ -309,7 +313,7 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 	}
 
 	if dir == upload {
-		if err := uploadError(workers, false); err != nil {
+		if err := closing.uploadError(workers, false); err != nil {
 			return result{}, err
 		}
 	}
@@ -329,10 +333,12 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 	}, nil
 }
 
-// Check the surviving connections after the kernel snapshot or after all
-// workers have finished, when no more resets can be recorded. A retired
-// connection contributes its previous bytes but cannot carry the run alone.
-func uploadError(workers []*worker, kernel bool) error {
+// uploadError checks the surviving connections after the kernel snapshot or
+// after all workers finish. A retired connection contributes its previous
+// bytes but cannot carry the run alone.
+func (u *uploadClose) uploadError(workers []*worker, kernel bool) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	var reset error
 	var unconfirmed bool
 	for _, w := range workers {
@@ -356,6 +362,13 @@ func uploadError(workers []*worker, kernel bool) error {
 		return errors.New("the speed test service never confirmed an upload")
 	}
 	return errTooSlow
+}
+
+// isUploadReset reports a peer TCP reset during an upload. When the peer
+// resets mid-body, net/http's readLoop can close the socket before writeLoop
+// finishes writing, surfacing EPIPE or net.ErrClosed.
+func isUploadReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed)
 }
 
 // A worker owns one persistent HTTP/1.1 connection. HTTP/1.1 keeps each
@@ -409,6 +422,7 @@ var errTooSlow = errors.New("the connection is too slow to finish an upload in t
 // decide. The order the run loop receives them in does not matter.
 type uploadClose struct {
 	mu     sync.Mutex
+	kernel bool // counting via TCP_INFO rather than confirmed requests
 	closed bool
 	err    error // the first failure before the read
 }
@@ -442,12 +456,13 @@ func (u *uploadClose) fail(err error) (late bool) {
 	return u.closed
 }
 
-// close closes the window and reads its count.
+// close closes the window and reads its count. If the kernel count is
+// unavailable, leave the window open so drain resets still retire cleanly.
 func (u *uploadClose) close(read func() (int64, bool)) windowCount {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.closed = true
 	n, ok := read()
+	u.closed = ok
 	return windowCount{n, ok, u.err}
 }
 
@@ -660,18 +675,26 @@ func (w *worker) measure(ctx context.Context, started time.Time, cfg config, clo
 	defer cancel()
 	size := w.warmSize
 	rate := float64(size) / max((w.warmTime-w.latency).Seconds(), 0.001)
+	var confirmedAt time.Time
 	for time.Now().Before(windowEnd) {
 		var ok bool
 		if size, ok = chooseSize(w.sizes, size, rate, w.latency, time.Until(windowEnd)); !ok {
 			break
 		}
 		w.started.Add(1)
+		before := w.bytes.Load()
 		took, err := w.do(ctx, upload, size, true)
 		if err != nil {
-			if errors.Is(err, syscall.ECONNRESET) && ctx.Err() == nil && closing.retire(w, err) {
-				return time.Now(), nil
+			if isUploadReset(err) && ctx.Err() == nil && closing.retire(w, err) {
+				if closing.kernel {
+					return time.Now(), nil
+				}
+				return confirmedAt, nil
 			}
 			return time.Time{}, err
+		}
+		if w.bytes.Load() > before {
+			confirmedAt = time.Now()
 		}
 		rate = float64(size) / max((took-w.latency).Seconds(), 0.001)
 	}
