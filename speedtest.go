@@ -136,7 +136,7 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 			case <-ctx.Done():
 				return
 			}
-			at, err := w.measure(ctx, started, cfg)
+			at, err := w.measure(ctx, started, cfg, &closing)
 			late := err != nil && closing.fail(err)
 			done <- end{at, err, late}
 		}()
@@ -185,18 +185,13 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 		}
 		return confirmed()
 	}
-	// Without a measured upload the kernel only counted the closing probes.
-	tooSlow := func() bool {
-		for _, w := range workers {
-			if w.started.Load() > 0 {
-				return false
-			}
-		}
-		return true
-	}
 
 	started = time.Now()
 	socket.start()
+	if socket != nil && !socket.ok {
+		socket = nil
+	}
+	closing.kernel = socket != nil
 	if cfg.test != nil && cfg.test.opened != nil {
 		cfg.test.opened(started)
 	}
@@ -224,8 +219,8 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 		if c.err != nil {
 			return result{}, c.err
 		}
-		if tooSlow() {
-			return result{}, errTooSlow
+		if err := closing.uploadError(workers, true); err != nil {
+			return result{}, err
 		}
 		return result{Bytes: c.bytes, Seconds: cfg.window.Seconds(), Mbps: mbps(c.bytes, cfg.window), Connections: connections}, nil
 	}
@@ -309,23 +304,20 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 		} else if n, ok := socket.delivered(); ok {
 			// Every worker stopped before the window closed. The kernel
 			// count holds, over the time the run took.
-			if tooSlow() {
-				return result{}, errTooSlow
+			if err := closing.uploadError(workers, true); err != nil {
+				return result{}, err
 			}
 			elapsed := ended.Sub(started)
 			return result{Bytes: n, Seconds: elapsed.Seconds(), Mbps: mbps(n, elapsed), Connections: connections}, nil
 		}
 	}
 
-	bytes := confirmed()
-	if bytes == 0 && dir == upload {
-		for _, w := range workers {
-			if w.acked > 0 {
-				return result{}, errors.New("the speed test service never confirmed an upload")
-			}
+	if dir == upload {
+		if err := closing.uploadError(workers, false); err != nil {
+			return result{}, err
 		}
-		return result{}, errTooSlow
 	}
+	bytes := confirmed()
 
 	// Downloads count in one window from the first measured byte. Uploads
 	// end when the server confirms the last byte.
@@ -339,6 +331,44 @@ func run(ctx context.Context, cfg config, dir mode, progress func(float64)) (res
 		Mbps:        mbps(bytes, elapsed),
 		Connections: connections,
 	}, nil
+}
+
+// uploadError checks the surviving connections after the kernel snapshot or
+// after all workers finish. A retired connection contributes its previous
+// bytes but cannot carry the run alone.
+func (u *uploadClose) uploadError(workers []*worker, kernel bool) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var reset error
+	var unconfirmed bool
+	for _, w := range workers {
+		if w.reset != nil {
+			reset = w.reset
+			continue
+		}
+		// The kernel can count a POST still in flight. Otherwise we
+		// need a confirmation on a surviving connection.
+		if kernel && w.started.Load() > 0 || !kernel && w.bytes.Load() > 0 {
+			return nil
+		}
+		if !kernel && w.acked > 0 {
+			unconfirmed = true
+		}
+	}
+	if reset != nil {
+		return reset
+	}
+	if unconfirmed {
+		return errors.New("the speed test service never confirmed an upload")
+	}
+	return errTooSlow
+}
+
+// isUploadReset reports a peer TCP reset during an upload. When the peer
+// resets mid-body, net/http's readLoop can close the socket before writeLoop
+// finishes writing, surfacing EPIPE or net.ErrClosed.
+func isUploadReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed)
 }
 
 // A worker owns one persistent HTTP/1.1 connection. HTTP/1.1 keeps each
@@ -358,9 +388,11 @@ type worker struct {
 	// An upload's acknowledgement does not prove its body arrived. The next
 	// request answered on the same connection does, so the bytes wait here
 	// until then.
-	pending int64
-	acked   int64        // measured upload bytes acknowledged, confirmed or not
-	started atomic.Int64 // measured uploads started
+	confirmedAt time.Time
+	pending     int64
+	acked       int64        // measured upload bytes acknowledged, confirmed or not
+	started     atomic.Int64 // measured uploads started
+	reset       error        // measured POST reset before the window closed, guarded by uploadClose.mu
 
 	latency  time.Duration // a request on the warm connection
 	warmSize int64
@@ -391,6 +423,7 @@ var errTooSlow = errors.New("the connection is too slow to finish an upload in t
 // decide. The order the run loop receives them in does not matter.
 type uploadClose struct {
 	mu     sync.Mutex
+	kernel bool // counting via TCP_INFO rather than confirmed requests
 	closed bool
 	err    error // the first failure before the read
 }
@@ -399,6 +432,19 @@ type windowCount struct {
 	bytes int64
 	ok    bool
 	err   error
+}
+
+// Retire only the connection whose measured upload was reset. Keep it
+// in both byte counts, including the kernel's count on socket close.
+// A reset after the snapshot must not change the result it captured.
+func (u *uploadClose) retire(w *worker, err error) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return false
+	}
+	w.reset = err
+	return true
 }
 
 // fail records err and reports whether the window had already closed.
@@ -411,12 +457,13 @@ func (u *uploadClose) fail(err error) (late bool) {
 	return u.closed
 }
 
-// close closes the window and reads its count.
+// close closes the window and reads its count. If the kernel count is
+// unavailable, leave the window open so drain resets still retire cleanly.
 func (u *uploadClose) close(read func() (int64, bool)) windowCount {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.closed = true
 	n, ok := read()
+	u.closed = ok
 	return windowCount{n, ok, u.err}
 }
 
@@ -600,7 +647,7 @@ func (w *worker) warm(ctx context.Context, deadline time.Time) (err error) {
 
 // measure transfers payload from started until the window closes and
 // returns when this connection's share of the measurement ended.
-func (w *worker) measure(ctx context.Context, started time.Time, cfg config) (time.Time, error) {
+func (w *worker) measure(ctx context.Context, started time.Time, cfg config, closing *uploadClose) (time.Time, error) {
 	windowEnd := started.Add(cfg.window)
 	if w.dir == download {
 		// Long streams keep the link busy. The shared window opens at the
@@ -637,6 +684,12 @@ func (w *worker) measure(ctx context.Context, started time.Time, cfg config) (ti
 		w.started.Add(1)
 		took, err := w.do(ctx, upload, size, true)
 		if err != nil {
+			if isUploadReset(err) && ctx.Err() == nil && closing.retire(w, err) {
+				if closing.kernel {
+					return time.Now(), nil
+				}
+				return w.confirmedAt, nil
+			}
 			return time.Time{}, err
 		}
 		rate = float64(size) / max((took-w.latency).Seconds(), 0.001)
@@ -715,7 +768,8 @@ func (w *worker) do(ctx context.Context, m mode, size int64, measured bool) (tim
 	}
 	// This response proves the server received the previous upload, but
 	// only if it came over the same connection.
-	if w.reused.Load() {
+	if w.pending > 0 && w.reused.Load() {
+		w.confirmedAt = time.Now()
 		w.bytes.Add(w.pending)
 	}
 	w.pending = 0
