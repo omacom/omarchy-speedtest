@@ -728,6 +728,34 @@ func TestUploadSizingTimeoutLeavesReadyConnectionsToMeasure(t *testing.T) {
 			}
 		})
 	}
+	t.Run("final flush probe", func(t *testing.T) {
+		t.Parallel()
+		// A worker that finished sizing just before warm-up ends can still hit
+		// the deadline on the trailing flush probe; the ready workers measure.
+		e := &service{readDelay: 25 * time.Millisecond}
+		var held atomic.Bool
+		var uploaded sync.Map
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, sent := uploaded.Load(r.RemoteAddr)
+			if r.URL.Path == "/upload" {
+				uploaded.Store(r.RemoteAddr, true)
+			}
+			if r.URL.Path == "/latency" && r.Header.Get("X-Speedtest-Phase") == "warmup" && sent && held.CompareAndSwap(false, true) {
+				<-r.Context().Done()
+				return
+			}
+			e.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		cfg := testConfig(srv.URL)
+		res, _ := measure(t, cfg, upload)
+		if !held.Load() {
+			t.Fatal("never stalled a final flush probe")
+		}
+		if res.Connections != cfg.connections-1 {
+			t.Errorf("measured on %d connections, want %d", res.Connections, cfg.connections-1)
+		}
+	})
 }
 
 func TestUploadWarmupErrorsStillEndTheRun(t *testing.T) {
@@ -741,7 +769,7 @@ func TestUploadWarmupErrorsStillEndTheRun(t *testing.T) {
 	}{
 		{name: "all uploads time out during sizing", path: "/upload", all: true},
 		{name: "initial probe times out", path: "/latency"},
-		{name: "final probe times out", path: "/latency", afterUpload: true},
+		{name: "all final probes time out", path: "/latency", afterUpload: true, all: true},
 		{name: "upload rejected during sizing", path: "/upload", reject: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
