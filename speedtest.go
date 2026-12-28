@@ -388,10 +388,11 @@ type worker struct {
 	// An upload's acknowledgement does not prove its body arrived. The next
 	// request answered on the same connection does, so the bytes wait here
 	// until then.
-	pending int64
-	acked   int64        // measured upload bytes acknowledged, confirmed or not
-	started atomic.Int64 // measured uploads started
-	reset   error        // measured POST reset before the window closed, guarded by uploadClose.mu
+	confirmedAt time.Time
+	pending     int64
+	acked       int64        // measured upload bytes acknowledged, confirmed or not
+	started     atomic.Int64 // measured uploads started
+	reset       error        // measured POST reset before the window closed, guarded by uploadClose.mu
 
 	latency  time.Duration // a request on the warm connection
 	warmSize int64
@@ -675,26 +676,21 @@ func (w *worker) measure(ctx context.Context, started time.Time, cfg config, clo
 	defer cancel()
 	size := w.warmSize
 	rate := float64(size) / max((w.warmTime-w.latency).Seconds(), 0.001)
-	var confirmedAt time.Time
 	for time.Now().Before(windowEnd) {
 		var ok bool
 		if size, ok = chooseSize(w.sizes, size, rate, w.latency, time.Until(windowEnd)); !ok {
 			break
 		}
 		w.started.Add(1)
-		before := w.bytes.Load()
 		took, err := w.do(ctx, upload, size, true)
 		if err != nil {
 			if isUploadReset(err) && ctx.Err() == nil && closing.retire(w, err) {
 				if closing.kernel {
 					return time.Now(), nil
 				}
-				return confirmedAt, nil
+				return w.confirmedAt, nil
 			}
 			return time.Time{}, err
-		}
-		if w.bytes.Load() > before {
-			confirmedAt = time.Now()
 		}
 		rate = float64(size) / max((took-w.latency).Seconds(), 0.001)
 	}
@@ -772,7 +768,8 @@ func (w *worker) do(ctx context.Context, m mode, size int64, measured bool) (tim
 	}
 	// This response proves the server received the previous upload, but
 	// only if it came over the same connection.
-	if w.reused.Load() {
+	if w.pending > 0 && w.reused.Load() {
+		w.confirmedAt = time.Now()
 		w.bytes.Add(w.pending)
 	}
 	w.pending = 0

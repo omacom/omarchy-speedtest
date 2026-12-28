@@ -1059,18 +1059,21 @@ func TestUploadReset(t *testing.T) {
 }
 
 func TestUploadResetDuringDrainDoesNotStretchConfirmedClock(t *testing.T) {
+	t.Run("before headers", func(t *testing.T) { testDrainReset(t, false) })
+	t.Run("after headers", func(t *testing.T) { testDrainReset(t, true) })
+}
+
+func testDrainReset(t *testing.T, sendHeaders bool) {
+	t.Helper()
 	t.Parallel()
 	var mu sync.Mutex
-	var first time.Time
+	var started, confirmed time.Time
 	var injected bool
-	_, srv := newService(t, &service{
+	e, srv := newService(t, &service{
 		readDelay: 25 * time.Millisecond,
 		resetUpload: func(w http.ResponseWriter, _ *http.Request) bool {
 			mu.Lock()
-			if first.IsZero() {
-				first = time.Now()
-			}
-			doReset := !injected && time.Since(first) >= 4*time.Second
+			doReset := !injected && time.Since(started) >= 4*time.Second
 			if doReset {
 				injected = true
 			}
@@ -1078,9 +1081,19 @@ func TestUploadResetDuringDrainDoesNotStretchConfirmedClock(t *testing.T) {
 			if !doReset {
 				return false
 			}
-			// Hold 2 s into drain before sending RST.
 			time.Sleep(2 * time.Second)
-			conn, _, err := http.NewResponseController(w).Hijack()
+			rc := http.NewResponseController(w)
+			if sendHeaders {
+				// The headers confirm the preceding POST even if this reply never finishes.
+				if err := rc.Flush(); err != nil {
+					t.Error(err)
+				}
+				mu.Lock()
+				confirmed = time.Now()
+				mu.Unlock()
+				time.Sleep(600 * time.Millisecond)
+			}
+			conn, _, err := rc.Hijack()
 			if err != nil {
 				t.Error(err)
 				return false
@@ -1094,18 +1107,27 @@ func TestUploadResetDuringDrainDoesNotStretchConfirmedClock(t *testing.T) {
 	})
 	cfg := testConfig(srv.URL)
 	cfg.connections = 2
-	cfg.test = &testHooks{confirmedOnly: true}
+	cfg.test = &testHooks{confirmedOnly: true, opened: func(at time.Time) {
+		mu.Lock()
+		started = at
+		mu.Unlock()
+	}}
 	res, err := run(t.Context(), cfg, upload, nil)
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	mu.Lock()
-	didReset := injected
-	mu.Unlock()
-	if !didReset {
+	defer mu.Unlock()
+	if !injected {
 		t.Fatal("never injected a drain-period reset")
 	}
-	if res.Seconds > 5.8 {
+	if sendHeaders {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if want := confirmed.Sub(started).Seconds(); res.Bytes != e.measured || res.Seconds < want-0.25 || res.Seconds > want+0.25 {
+			t.Errorf("got %+v, want %d bytes confirmed at %.2fs", res, e.measured, want)
+		}
+	} else if res.Seconds > 5.8 {
 		t.Errorf("late reset stretched confirmed clock to %.2fs, want ~5s", res.Seconds)
 	}
 }
